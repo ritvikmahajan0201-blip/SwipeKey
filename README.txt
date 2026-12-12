@@ -7,7 +7,9 @@ INSTALL (once): double-click "Install SwipeKey (taskbar + tray).bat"
   - adds a SwipeKey icon on your Desktop + Start menu. To pin it to the
     taskbar: right-click it -> Show more options -> Pin to taskbar.
     Clicking the pinned button shows/hides the keyboard.
-  - Ctrl+Alt+K shows/hides the keyboard from anywhere
+  - Click your mouse's SCROLL WHEEL anywhere to show/hide the keyboard
+    (tray menu: Single click / Double click to keep browser middle-click / Off)
+  - Ctrl+Alt+K also shows/hides the keyboard from anywhere
   - starts automatically (hidden in the tray) when you log in
   Windows 11 tip: if the tray icon is hidden under the ^ arrow, go to
   Settings > Personalization > Taskbar > Other system tray icons > SwipeKey: On

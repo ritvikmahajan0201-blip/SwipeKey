@@ -30,6 +30,7 @@ import tkinter as tk
 
 IS_WIN = sys.platform == "win32"
 APP = "SwipeKey"
+VERSION = "1.4"
 
 
 # --------------------------------------------------------------------------
@@ -48,6 +49,34 @@ def data_dir():
 
 
 SETTINGS_FILE = os.path.join(data_dir(), "settings.json")
+
+
+def _log_path():
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "swipekey.log")
+
+
+def log(msg):
+    """Append a line to swipekey.log next to the app (for troubleshooting)."""
+    try:
+        p = _log_path()
+        if os.path.exists(p) and os.path.getsize(p) > 200_000:
+            os.replace(p, p + ".old")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def _excepthook(t, v, tb):
+    import traceback
+    log("ERROR " + "".join(traceback.format_exception(t, v, tb)))
+
+
+sys.excepthook = _excepthook
 
 
 def load_settings():
@@ -428,6 +457,23 @@ if IS_WIN:
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
+    LowLevelMouseProc = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("pt", POINT), ("mouseData", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, LowLevelMouseProc, wintypes.HINSTANCE, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = LRESULT
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+
+    WH_MOUSE_LL = 14
+    WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
+    LLMHF_INJECTED = 0x1
+    DOUBLE_CLICK_S = 0.4
+
     WM_APP_TRAY = 0x8000 + 1
     WM_APP_QUIT = 0x8000 + 2
     WM_HOTKEY = 0x0312
@@ -444,10 +490,22 @@ if IS_WIN:
             self.icon_path = icon_path
             self.post = post
             self.menu_items = menu_items
+            self.mclick_mode = "single"     # "single" | "double" | "off"
+            self._last_mdown = 0.0
+            self._swallow_up = False
+            self._events_logged = 0
             self.hwnd = None
             self.ready = threading.Event()
 
         def run(self):
+            try:
+                self._run()
+            except Exception:
+                import traceback
+                log("ERROR in tray thread: " + traceback.format_exc())
+                self.ready.set()
+
+        def _run(self):
             self._proc = WNDPROC(self._wndproc)
             hinst = kernel32.GetModuleHandleW(None)
             wc = WNDCLASSW()
@@ -465,6 +523,16 @@ if IS_WIN:
             self._add()
             # Ctrl+Alt+K  (MOD_ALT=1, MOD_CONTROL=2, MOD_NOREPEAT=0x4000)
             self.hotkey_ok = bool(user32.RegisterHotKey(self.hwnd, 1, 0x1 | 0x2 | 0x4000, ord("K")))
+            # middle mouse button (scroll-wheel click) -> show/hide keyboard
+            self._mproc = LowLevelMouseProc(self._mouse_hook)
+            self.mhook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mproc,
+                                                  kernel32.GetModuleHandleW(None), 0)
+            if not self.mhook:
+                err = ctypes.get_last_error()
+                self.mhook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mproc, None, 0)
+                log(f"mouse hook retry without module handle (first error {err}) -> {bool(self.mhook)}")
+            log(f"tray icon added; hotkey Ctrl+Alt+K ok={self.hotkey_ok}; "
+                f"scroll-wheel hook ok={bool(self.mhook)} (error {ctypes.get_last_error()})")
             self.ready.set()
             msg = MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -483,7 +551,7 @@ if IS_WIN:
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
             nid.uCallbackMessage = WM_APP_TRAY
             nid.hIcon = self.hicon
-            nid.szTip = "SwipeKey - click to show/hide (Ctrl+Alt+K)"
+            nid.szTip = f"SwipeKey {VERSION} - scroll-wheel click or Ctrl+Alt+K"
             shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
         def balloon(self, title, text):
@@ -518,6 +586,31 @@ if IS_WIN:
             if cmd and items[cmd - 1]:
                 self.post(items[cmd - 1][1])
 
+        def _mouse_hook(self, code, wp, lp):
+            # Keep this fast: it runs for every mouse event on the system.
+            if code == 0 and (wp == WM_MBUTTONDOWN or wp == WM_MBUTTONUP) \
+                    and self.mclick_mode != "off":
+                if self._events_logged < 6:
+                    self._events_logged += 1
+                    log(f"middle button {'down' if wp == WM_MBUTTONDOWN else 'up'} (mode={self.mclick_mode})")
+                if True:
+                    if wp == WM_MBUTTONDOWN:
+                        if self.mclick_mode == "single":
+                            self._swallow_up = True
+                            self.post("toggle")
+                            return 1                  # eat the click
+                        now = time.time()             # "double" mode
+                        if now - self._last_mdown < DOUBLE_CLICK_S:
+                            self._last_mdown = 0.0
+                            self._swallow_up = True
+                            self.post("toggle")
+                            return 1
+                        self._last_mdown = now        # first click passes through
+                    elif self._swallow_up:
+                        self._swallow_up = False
+                        return 1
+            return user32.CallNextHookEx(None, code, wp, lp)
+
         def _wndproc(self, hwnd, msg, wp, lp):
             if msg == WM_APP_TRAY:
                 ev = lp & 0xFFFF
@@ -533,6 +626,8 @@ if IS_WIN:
                 self._add()
                 return 0
             if msg == WM_APP_QUIT:
+                if getattr(self, "mhook", None):
+                    user32.UnhookWindowsHookEx(self.mhook)
                 nid = self._nid()
                 shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
                 user32.DestroyWindow(hwnd)
@@ -737,6 +832,7 @@ class SwipeKeyboard:
 
         self.settings = load_settings()
         self.root = tk.Tk()
+        self.root.report_callback_exception = lambda *e: _excepthook(*e)
         self.root.title(APP)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -820,6 +916,7 @@ class SwipeKeyboard:
         if Tray is not None:
             ico = resource("swipekey.ico")
             self.tray = Tray(ico, self.cmdq.put, self.menu_items)
+            self.tray.mclick_mode = self.settings.get("mclick", "single")
             self.tray.start()
             self.tray.ready.wait(3)
             if IS_WIN and self.tray.hwnd:
@@ -829,8 +926,15 @@ class SwipeKeyboard:
                 save_settings(self.settings)
                 self.root.after(1200, lambda: self.tray.balloon(
                     "SwipeKey is in your taskbar",
-                    "Click the keyboard icon near the clock (or press Ctrl+Alt+K) "
-                    "to show or hide it. Right-click it for options."))
+                    "Click your mouse's scroll wheel (or press Ctrl+Alt+K, or click the "
+                    "tray icon) to show or hide it. Right-click the tray icon for options."))
+            elif not self.settings.get("mclick_tip"):
+                self.settings["mclick_tip"] = True
+                save_settings(self.settings)
+                self.root.after(1200, lambda: self.tray.balloon(
+                    "New: scroll-wheel click",
+                    "Click your mouse's scroll wheel anywhere to show or hide SwipeKey. "
+                    "Change it from the tray icon's menu."))
         if start_hidden:
             self.hide()
         self.root.after(100, self.poll_cmds)
@@ -1179,6 +1283,7 @@ class SwipeKeyboard:
         self.root.after(100, self.poll_cmds)
 
     def handle_cmd(self, cmd):
+        log(f"command: {cmd}")
         if cmd == "toggle":
             if self.hidden or self.minimized:
                 self.show()
@@ -1194,6 +1299,12 @@ class SwipeKeyboard:
         elif cmd == "trail":
             self.show()
             self.button("trail")
+        elif cmd.startswith("mclick_"):
+            mode = cmd.split("_", 1)[1]
+            self.settings["mclick"] = mode
+            save_settings(self.settings)
+            if self.tray:
+                self.tray.mclick_mode = mode
         elif cmd == "autostart":
             set_autostart(not autostart_enabled())
         elif cmd == "quit":
@@ -1202,11 +1313,17 @@ class SwipeKeyboard:
     def menu_items(self):
         # called from the tray thread: only read simple state here
         shown = not self.hidden and not self.minimized
+        mode = self.settings.get("mclick", "single")
         return [
             (("Hide keyboard" if shown else "Show keyboard") + "\tCtrl+Alt+K", "toggle", False),
             None,
             ("Language: " + LANG_NAMES[self.dec.mode], "lang", False),
             ("Trail style: " + TRAILS[self.trail_style][0], "trail", False),
+            None,
+            ("Scroll-wheel click: Single click", "mclick_single", mode == "single"),
+            ("Scroll-wheel click: Double click (keeps browser middle-click)", "mclick_double", mode == "double"),
+            ("Scroll-wheel click: Off", "mclick_off", mode == "off"),
+            None,
             ("Start with Windows", "autostart", autostart_enabled()),
             None,
             ("Quit SwipeKey", "quit", False),
@@ -1613,6 +1730,7 @@ def main():
     args = sys.argv[1:]
     tray_start = "--tray" in args
     server = become_primary()
+    log(f"start v{VERSION} args={args} primary={server is not None} python={sys.executable}")
     if server is None:
         # already running: launched from the taskbar/Start menu -> toggle it
         if not tray_start:
